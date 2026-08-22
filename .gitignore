@@ -1,0 +1,17 @@
+# Personal data — never commit
+tasks.json
+tasks.json.bak
+tasks.json.tmp
+
+# Runtime artifacts
+goals.log
+.tmp/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# OS / editor
+Thumbs.db
+.DS_Store
