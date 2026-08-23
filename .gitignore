@@ -15,3 +15,14 @@ __pycache__/
 # OS / editor
 Thumbs.db
 .DS_Store
+
+# Debug/analysis scratch from the genie-warp investigation
+_dense/
+_frames/
+_extract.py
+_grep.txt
+_grep2.txt
+_out.txt
+_vid.txt
+bugs/
+test_genie.py
