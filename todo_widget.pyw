@@ -15,9 +15,13 @@ except Exception:
         pass
 
 try:
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw, ImageFilter
 except ImportError:
     Image = ImageDraw = None
+try:
+    from PIL import ImageGrab
+except Exception:
+    ImageGrab = None
 
 DATA_FILE: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tasks.json')
 LOG_FILE: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'goals.log')
@@ -34,6 +38,91 @@ def _log(msg: str) -> None:
     except Exception:
         pass
 
+
+# ── Win32 layered-window support (per-pixel alpha for the floating icon) ─────
+# Tk's -transparentcolor can only hide ONE exact color, which forces ugly
+# trade-offs (dark fringes OR jagged edges). A WS_EX_LAYERED window updated
+# via UpdateLayeredWindow gets true per-pixel alpha: perfectly smooth
+# anti-aliased edges over any background, and click-through where alpha == 0.
+if sys.platform == 'win32':
+    from ctypes import wintypes
+
+    class _BLENDFUNCTION(ctypes.Structure):
+        _fields_ = [('BlendOp', ctypes.c_byte),
+                    ('BlendFlags', ctypes.c_byte),
+                    ('SourceConstantAlpha', ctypes.c_byte),
+                    ('AlphaFormat', ctypes.c_byte)]
+
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [('biSize', wintypes.DWORD),
+                    ('biWidth', wintypes.LONG),
+                    ('biHeight', wintypes.LONG),
+                    ('biPlanes', wintypes.WORD),
+                    ('biBitCount', wintypes.WORD),
+                    ('biCompression', wintypes.DWORD),
+                    ('biSizeImage', wintypes.DWORD),
+                    ('biXPelsPerMeter', wintypes.LONG),
+                    ('biYPelsPerMeter', wintypes.LONG),
+                    ('biClrUsed', wintypes.DWORD),
+                    ('biClrImportant', wintypes.DWORD)]
+
+    class _BITMAPINFO(ctypes.Structure):
+        _fields_ = [('bmiHeader', _BITMAPINFOHEADER),
+                    ('bmiColors', wintypes.DWORD * 3)]
+
+    _user32 = ctypes.windll.user32
+    _gdi32 = ctypes.windll.gdi32
+
+    _AC_SRC_OVER, _AC_SRC_ALPHA = 0, 1
+    _ULW_ALPHA = 2
+    _DIB_RGB_COLORS = 0
+    _GWL_EXSTYLE = -20
+    _WS_EX_LAYERED = 0x00080000
+    _WS_EX_TOPMOST = 0x00000008
+
+    _user32.GetParent.restype = wintypes.HWND
+    _user32.GetParent.argtypes = [wintypes.HWND]
+
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        _GetWindowLong = _user32.GetWindowLongPtrW
+        _SetWindowLong = _user32.SetWindowLongPtrW
+    else:
+        _GetWindowLong = _user32.GetWindowLongW
+        _SetWindowLong = _user32.SetWindowLongW
+    _GetWindowLong.argtypes = [wintypes.HWND, ctypes.c_int]
+    _GetWindowLong.restype = ctypes.c_ssize_t
+    _SetWindowLong.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    _SetWindowLong.restype = ctypes.c_ssize_t
+
+    _gdi32.CreateDIBSection.argtypes = [wintypes.HDC, ctypes.POINTER(_BITMAPINFO),
+                                        wintypes.UINT, ctypes.POINTER(ctypes.c_void_p),
+                                        wintypes.HANDLE, wintypes.DWORD]
+    _gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+
+    # GDI handles are NOT guaranteed to fit in 32 bits — without these
+    # declarations ctypes falls back to c_int and raises
+    # 'OverflowError: int too long to convert' whenever Windows hands us a
+    # handle above 0x7FFFFFFF.
+    _user32.GetDC.argtypes = [wintypes.HWND]
+    _user32.GetDC.restype = wintypes.HDC
+    _user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    _user32.ReleaseDC.restype = ctypes.c_int
+    _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    _gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    _gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    _gdi32.DeleteDC.restype = wintypes.BOOL
+    _gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    _gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    _gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    _gdi32.DeleteObject.restype = wintypes.BOOL
+
+    _user32.UpdateLayeredWindow.argtypes = [
+        wintypes.HWND, wintypes.HDC,
+        ctypes.POINTER(wintypes.POINT), ctypes.POINTER(wintypes.SIZE),
+        wintypes.HDC, ctypes.POINTER(wintypes.POINT),
+        wintypes.COLORREF, ctypes.POINTER(_BLENDFUNCTION), wintypes.DWORD]
+    _user32.UpdateLayeredWindow.restype = wintypes.BOOL
+
 # ── Layout Constants ─────────────────────────────────────────────────────────
 WINDOW_WIDTH = 290
 WINDOW_HEIGHT = 420
@@ -45,12 +134,9 @@ INPUT_HEIGHT = 44
 FLOAT_ICON_SIZE = 32
 FLOAT_MARGIN_X = 24
 FLOAT_MARGIN_Y = 60
-ANIM_STEPS_COLOR = 8
-ANIM_STEPS_WINDOW = 12
 ANIM_INTERVAL_MS = 14
 DRAG_THRESHOLD = 5
 MINIMIZED_HEIGHT = 44
-SLIDE_OFFSET = 32
 TRAY_ICON_SIZE = 64
 MAX_TASK_LENGTH = 200
 UNDO_TIMEOUT_MS = 5000
@@ -60,6 +146,9 @@ REMINDER_POLL_MS = 60000  # check for overdue tasks every 60s
 FI_MAG_SIZE = 48        # magnified icon size
 FI_MAG_STEPS = 8        # animation steps
 FI_MAG_INTERVAL = 16    # ms between frames
+GENIE_FRAMES = 14       # frames for the true genie warp animation
+GENIE_INTERVAL_MS = 12  # ms between genie frames (~156ms total — snappy)
+GENIE_ROWS = 64         # horizontal slices used per warp frame
 
 # Priority System
 PRIORITY_COLORS = {'high': '#ef4444', 'med': '#eab308', 'low': '#22c55e'}
@@ -134,6 +223,67 @@ SEARCH_DEBOUNCE_MS = 100
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Genie-warp geometry (pure math — no Tk/PIL, unit-testable)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _bezier(p0: float, pc: float, p1: float, t: float) -> float:
+    """Quadratic bezier value at t."""
+    u = 1.0 - t
+    return u * u * p0 + 2.0 * u * t * pc + t * t * p1
+
+
+def _genie_rows(ww: int, wh: int, ax: int, ay: int, p: float,
+                rows: int = GENIE_ROWS):
+    """Compute the funnel-warp row layout for one genie animation frame.
+
+    The window content (ww x wh) is sucked toward the anchor point (ax, ay)
+    given in WINDOW-LOCAL coordinates. Progress p: 0 = intact window,
+    1 = fully consumed by the anchor.
+
+    Returns a list of per-row tuples (dest_y, dest_h, half_w, center_x):
+    each destination horizontal slice of the warped silhouette. Sides are
+    quadratic beziers with an inward-pulled control point => concave funnel.
+    """
+    p = max(0.0, min(1.0, p))
+    # Eased progressions — the bottom accelerates into the anchor while the
+    # top lags behind, producing the liquid stretch of macOS's genie.
+    e_bottom = p ** 1.6
+    e_top    = p ** 2.8
+    e_wb     = p ** 1.25   # bottom width pinches earliest
+    e_wt     = p ** 2.1    # top width narrows later
+
+    cx_b = ww / 2 + (ax - ww / 2) * e_bottom
+    cy_b = wh     + (ay - wh)     * e_bottom
+    cx_t = ww / 2 + (ax - ww / 2) * e_top
+    cy_t = ay * e_top
+
+    half_b = (ww / 2) * (1.0 - e_wb) ** 1.15
+    half_t = (ww / 2) * (1.0 - e_wt) ** 0.85
+    # Concavity: control point pulled toward the centerline
+    half_c = (half_t + half_b) / 2 * 0.62
+    cx_c   = (cx_t + cx_b) / 2
+    cy_c   = (cy_t + cy_b) / 2
+
+    out = []
+    span = cy_b - cy_t
+    for j in range(rows):
+        v = (j + 0.5) / rows
+        y0 = cy_t + span * (j / rows)
+        y1 = cy_t + span * ((j + 1) / rows)
+        half_w = _bezier(half_t, half_c, half_b, v)
+        cxc    = _bezier(cx_t, cx_c, cx_b, v)
+        out.append((y0, max(1.0, y1 - y0), half_w, cxc))
+    return out
+
+
+def _genie_alpha(p: float) -> int:
+    """Global opacity for a genie frame — stay opaque until late in the suck."""
+    if p < 0.75:
+        return 255
+    return int(255 - (p - 0.75) / 0.25 * 70)   # fades to ~185
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Data Layer — TaskStore
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -155,6 +305,7 @@ class TaskStore:
         self.sort_mode: str = store.get('sort_mode', 'manual')
         if self.sort_mode not in SORT_MODES:
             self.sort_mode = 'manual'
+        self.genie: bool = bool(store.get('genie', True))
         self._undo_stack: list[tuple[int, dict]] = []
 
     # ── Normalization / Migration ────────────────────────────────────────────
@@ -240,6 +391,7 @@ class TaskStore:
             'theme':       self.theme,
             'active_list': self.current_list,
             'sort_mode':   self.sort_mode,
+            'genie':       self.genie,
         }
         tmp_path = self.data_file + '.tmp'
         try:
@@ -535,6 +687,21 @@ def make_tray_image():
     d.rectangle([37,44,52,50], fill=(255,255,255,180))
     return img
 
+def _feather_ramp(width: int, feather: int) -> Image.Image:
+    """One-row 'L' mask: linear fade-in over `feather` px on BOTH sides,
+    fully opaque in between (symmetric by construction). Used as the soft
+    left/right edge mask for genie warp strips."""
+    row = [255] * width
+    f = max(1, min(feather, width // 2))
+    for x in range(f):
+        a = int(255 * x / f)
+        row[x] = a
+        row[width - 1 - x] = a
+    img = Image.new('L', (width, 1))
+    img.putdata(row)
+    return img
+
+
 class TodoWidget:
     def __init__(self) -> None:
         self.root = tk.Tk()
@@ -573,6 +740,8 @@ class TodoWidget:
         self._minimized: bool = False
         self._full_h: int = WINDOW_HEIGHT
         self._rendering: bool = False
+        self._animating: bool = False   # genie transition in progress
+        self._last_snapshot = None      # window photo reused by show/hide warps
         self._undo_timer_id = None
         # Row reorder state
         self._reorder_task: dict | None = None
@@ -606,27 +775,21 @@ class TodoWidget:
 
     # ── Floating Icon ────────────────────────────────────────────────────────
     def _build_float_icon(self):
-        """Minimal floating dot icon: anti-aliased black circle with white inner circle."""
+        """Minimal floating dot icon rendered with TRUE per-pixel alpha via a
+        Win32 layered window — perfectly smooth edges over any background,
+        click-through where transparent. Falls back to color-key transparency
+        (crisp but unsmoothed edges) if layered windows are unavailable."""
         self.float_icon = tk.Toplevel(self.root)
         self.float_icon.overrideredirect(True)
         self.float_icon.attributes('-topmost', True)
-        self.float_icon.attributes('-alpha', 0.92)
         self.float_icon.configure(bg='#010101')
-        self.float_icon.wm_attributes('-transparentcolor', '#010101')
 
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        x = sw - FLOAT_ICON_SIZE - FLOAT_MARGIN_X
-        y = sh - FLOAT_ICON_SIZE - FLOAT_MARGIN_Y
-        self.float_icon.geometry(f'{FLOAT_ICON_SIZE}x{FLOAT_ICON_SIZE}+{x}+{y}')
-
-        # Generate smooth anti-aliased icon via PIL (4x supersample)
-        self._fi_img_normal = self._make_fi_image('#18181b')
-        self._fi_img_hover  = self._make_fi_image(C['accent'])
-
-        self._fi_lbl = tk.Label(self.float_icon, image=self._fi_img_normal,
-                                bg='#010101', cursor='hand2', bd=0)
-        self._fi_lbl.pack()
+        # Icon position/size are tracked manually: the layered window paints
+        # itself via UpdateLayeredWindow instead of Tk geometry.
+        self._fi_x = sw - FLOAT_ICON_SIZE - FLOAT_MARGIN_X
+        self._fi_y = sh - FLOAT_ICON_SIZE - FLOAT_MARGIN_Y
 
         self._fi_dragged = False
         self._fi_dx = 0
@@ -634,28 +797,59 @@ class TodoWidget:
         self._fi_cur_size = FLOAT_ICON_SIZE
         self._fi_anim_id = None
         self._fi_hovering = False
-        self._fi_img_cache: dict[tuple[str, int], 'ImageTk.PhotoImage'] = {}
+        self._fi_img_cache: dict[tuple[str, int], object] = {}
 
-        self._fi_lbl.bind('<ButtonPress-1>', self._fi_press)
-        self._fi_lbl.bind('<B1-Motion>', self._fi_drag)
-        self._fi_lbl.bind('<ButtonRelease-1>', self._fi_release)
-        self._fi_lbl.bind('<Enter>', lambda e: self._fi_hover(True))
-        self._fi_lbl.bind('<Leave>', lambda e: self._fi_hover(False))
+        self._fi_img_normal = self._make_fi_image('#18181b')
+        self._fi_img_hover  = self._make_fi_image(C['accent'])
+        self._fi_cur_rgba = self._fi_img_normal
 
-    def _make_fi_image(self, outer_color: str, size: int = None) -> tk.PhotoImage:
-        """Render a smooth circle icon without the dark edge fringe.
+        painted = False
+        if self._enable_fi_layered():
+            self._fi_layered = True
+            # Keep Tk's geometry record aligned with the painted surface;
+            # otherwise Tk's own map/resize logic can override our window.
+            self.float_icon.geometry(
+                f'{FLOAT_ICON_SIZE}x{FLOAT_ICON_SIZE}+{self._fi_x}+{self._fi_y}')
+            # Tk may recreate the native window on first map — repaint then
+            self.float_icon.bind('<Map>', lambda e: self._update_fi_layered())
+            painted = self._update_fi_layered()
 
-        Tk's -transparentcolor only hides pixels that EXACTLY match the key
-        color. Blending the circle edge toward the near-black key color
-        (the old approach) left half-blended dark pixels around the icon,
-        which read as an ugly black outline — especially on the green hover
-        state. Instead we:
-          1. render an 8x-supersampled COVERAGE MASK of the circles,
-          2. downsample it (LANCZOS) for smooth sub-pixel coverage,
-          3. paste pure icon color only where coverage is high enough,
-             leaving everything else EXACTLY the key color (invisible).
-        Result: crisp, fringe-free edges at any size."""
-        from PIL import ImageTk
+        if painted:
+            self._bind_float_icon(self.float_icon)
+            self.float_icon.configure(cursor='hand2')
+        else:
+            # Layered windows unavailable or failed — degrade gracefully to
+            # color-key transparency (crisp edges) rather than no icon at all.
+            if self._fi_layered:
+                _log('[floaticon] initial paint failed; using color-key fallback')
+            self._fi_layered = False
+            self._build_fi_keyed_label()
+
+    def _build_fi_keyed_label(self) -> None:
+        """Fallback surface: color-key transparency + PhotoImage label."""
+        self.float_icon.attributes('-transparentcolor', '#010101')
+        photo = self._make_fi_photo('#18181b')
+        self._fi_lbl = tk.Label(self.float_icon, image=photo,
+                                bg='#010101', cursor='hand2', bd=0)
+        self._fi_lbl.pack()
+        self.float_icon.geometry(
+            f'{FLOAT_ICON_SIZE}x{FLOAT_ICON_SIZE}+{self._fi_x}+{self._fi_y}')
+        self._bind_float_icon(self._fi_lbl)
+
+    def _bind_float_icon(self, widget) -> None:
+        """Attach press/drag/release/hover handlers to the icon surface."""
+        widget.bind('<ButtonPress-1>', self._fi_press)
+        widget.bind('<B1-Motion>', self._fi_drag)
+        widget.bind('<ButtonRelease-1>', self._fi_release)
+        widget.bind('<Enter>', lambda e: self._fi_hover(True))
+        widget.bind('<Leave>', lambda e: self._fi_hover(False))
+
+    def _make_fi_image(self, outer_color: str, size: int = None):
+        """Render the dot icon as a true-alpha RGBA image.
+
+        The anti-aliased coverage mask becomes the alpha channel directly, so
+        edges blend smoothly against ANY background — no key-color fringe and
+        no jagged pixels. Cached by (color, size)."""
         s = size or FLOAT_ICON_SIZE
         cache_key = (outer_color.lower(), s)
         if hasattr(self, '_fi_img_cache') and cache_key in self._fi_img_cache:
@@ -668,33 +862,151 @@ class TodoWidget:
         pad = 1 * scale            # 1px padding so curves aren't clipped
         ip = (s // 4 + 1) * scale  # inner white circle inset
 
-        # ── Coverage mask: which pixels belong to the icon at all ──
+        # Coverage mask -> alpha channel (this IS the smoothness)
         mask_big = Image.new('L', (big, big), 0)
         md = ImageDraw.Draw(mask_big)
         md.ellipse([pad, pad, big - pad - 1, big - pad - 1], fill=255)
         md.ellipse([ip, ip, big - ip - 1, big - ip - 1], fill=255)
         mask = mask_big.resize((s, s), Image.LANCZOS)
 
-        # ── Color layer: smooth interior transition outer→inner ──
+        # Color layer: outer circle with a soft inner white core
         col_big = Image.new('RGB', (big, big), (r, g, b))
         cd = ImageDraw.Draw(col_big)
         cd.ellipse([ip, ip, big - ip - 1, big - ip - 1], fill=(255, 255, 255))
         col = col_big.resize((s, s), Image.LANCZOS)
 
-        # ── Composite onto the key color with a hard coverage cutoff ──
+        out = col.convert('RGBA')
+        out.putalpha(mask)
+        if hasattr(self, '_fi_img_cache'):
+            self._fi_img_cache[cache_key] = out
+        return out
+
+    def _make_fi_photo(self, outer_color: str, size: int = None) -> tk.PhotoImage:
+        """Fallback renderer for the color-key path: crisp cutoff composite."""
+        from PIL import ImageTk
+        img_rgba = self._make_fi_image(outer_color, size=size)
+        s = img_rgba.width
         key = (1, 1, 1)  # must match -transparentcolor '#010101'
         out = Image.new('RGB', (s, s), key)
-        px_m, px_c, px_o = mask.load(), col.load(), out.load()
-        threshold = 100  # coverage (0-255) needed for a pixel to be opaque
+        px_in, px_out = img_rgba.load(), out.load()
+        threshold = 100  # alpha needed to survive keying
         for y in range(s):
             for x in range(s):
-                if px_m[x, y] >= threshold:
-                    px_o[x, y] = px_c[x, y]
-
+                r, g, b, a = px_in[x, y]
+                if a >= threshold:
+                    px_out[x, y] = (r, g, b)
         photo = ImageTk.PhotoImage(out)
-        if hasattr(self, '_fi_img_cache'):
-            self._fi_img_cache[cache_key] = photo
         return photo
+
+    # ── Layered window plumbing (true per-pixel alpha) ───────────────────────
+    @staticmethod
+    def _win_hwnd(tl):
+        """Top-level HWND of a Tk Toplevel (overrideredirect windows have no
+        WM frame; GetParent may return 0)."""
+        wid = tl.winfo_id()
+        hwnd = ctypes.windll.user32.GetParent(wid) if sys.platform == 'win32' else 0
+        return hwnd or wid
+
+    def _hwnd_of(self):
+        return self._win_hwnd(self.float_icon)
+
+    @staticmethod
+    def _win_layered_enable(tl) -> bool:
+        """Add WS_EX_LAYERED to a Toplevel. Returns True on success."""
+        if sys.platform != 'win32':
+            return False
+        try:
+            hwnd = TodoWidget._win_hwnd(tl)
+            style = _GetWindowLong(hwnd, _GWL_EXSTYLE)
+            if not style & _WS_EX_LAYERED:
+                _SetWindowLong(hwnd, _GWL_EXSTYLE, style | _WS_EX_LAYERED)
+            return True
+        except Exception as e:
+            _log(f'[layered] unavailable: {e}')
+            return False
+
+    def _enable_fi_layered(self) -> bool:
+        """Add WS_EX_LAYERED to the float-icon window."""
+        return self._win_layered_enable(self.float_icon)
+
+    @staticmethod
+    def _win_layered_paint(tl, img, x: int, y: int,
+                           const_alpha: int = 255, tag: str = 'layered') -> bool:
+        """Composite an RGBA PIL image onto a layered Toplevel with true alpha.
+        UpdateLayeredWindow also owns the window's position and size."""
+        try:
+            hwnd = TodoWidget._win_hwnd(tl)
+            # Tk RECREATES the native Win32 window when an overrideredirect
+            # Toplevel first maps, dropping any WS_EX_LAYERED set earlier — reapply.
+            if not (_GetWindowLong(hwnd, _GWL_EXSTYLE) & _WS_EX_LAYERED):
+                if not TodoWidget._win_layered_enable(tl):
+                    return False
+            w, h = img.size
+            raw = bytearray(img.convert('RGBA').tobytes('raw', 'BGRA'))
+            for i in range(0, len(raw), 4):   # premultiply RGB by alpha
+                a = raw[i + 3]
+                if a != 255:
+                    raw[i]     = raw[i]     * a // 255
+                    raw[i + 1] = raw[i + 1] * a // 255
+                    raw[i + 2] = raw[i + 2] * a // 255
+
+            hdr = _BITMAPINFO()
+            hdr.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            hdr.bmiHeader.biWidth = w
+            hdr.bmiHeader.biHeight = -h      # negative => top-down rows
+            hdr.bmiHeader.biPlanes = 1
+            hdr.bmiHeader.biBitCount = 32
+
+            hdc_screen = _user32.GetDC(0)
+            try:
+                hdc_mem = _gdi32.CreateCompatibleDC(hdc_screen)
+                pbits = ctypes.c_void_p()
+                hbmp = _gdi32.CreateDIBSection(hdc_screen, ctypes.byref(hdr),
+                                               _DIB_RGB_COLORS,
+                                               ctypes.byref(pbits), None, 0)
+                ctypes.memmove(pbits, bytes(raw), len(raw))
+                prev = _gdi32.SelectObject(hdc_mem, hbmp)
+
+                pt_dst = wintypes.POINT(int(x), int(y))
+                size = wintypes.SIZE(w, h)
+                pt_src = wintypes.POINT(0, 0)
+                blend = _BLENDFUNCTION(_AC_SRC_OVER, 0,
+                                       max(0, min(255, int(const_alpha))),
+                                       _AC_SRC_ALPHA)
+                ok = _user32.UpdateLayeredWindow(
+                    hwnd, hdc_screen, ctypes.byref(pt_dst),
+                    ctypes.byref(size), hdc_mem, ctypes.byref(pt_src),
+                    0, ctypes.byref(blend), _ULW_ALPHA)
+
+                _gdi32.SelectObject(hdc_mem, prev)
+                _gdi32.DeleteObject(hbmp)
+                _gdi32.DeleteDC(hdc_mem)
+            finally:
+                _user32.ReleaseDC(0, hdc_screen)
+            if not ok:
+                raise OSError('UpdateLayeredWindow returned FALSE')
+            return True
+        except Exception as e:
+            _log(f'[{tag}] paint failed: {e}')
+            return False
+
+    def _update_fi_layered(self) -> bool:
+        """Composite the current RGBA icon onto the screen with real alpha."""
+        img = getattr(self, '_fi_cur_rgba', None)
+        if img is None or not self.float_icon.winfo_exists():
+            return False
+        ok = self._win_layered_paint(self.float_icon, img,
+                                     int(self._fi_x), int(self._fi_y),
+                                     const_alpha=235, tag='floaticon')
+        if ok:
+            # Mirror the painted rect into Tk so a later Tk-initiated
+            # SetWindowPos can't clobber position or size.
+            w, h = img.size
+            try:
+                self.float_icon.geometry(f'{w}x{h}+{int(self._fi_x)}+{int(self._fi_y)}')
+            except Exception:
+                pass
+        return ok
 
     def _make_header_logo(self) -> tk.PhotoImage:
         """Draw a sun/compass logo matching the user's reference image."""
@@ -744,14 +1056,20 @@ class TodoWidget:
 
     def _fi_press(self, e):
         self._fi_dragged = False
-        self._fi_dx = e.x_root - self.float_icon.winfo_x()
-        self._fi_dy = e.y_root - self.float_icon.winfo_y()
+        self._fi_dx = e.x_root - (self._fi_x if self._fi_layered
+                                  else self.float_icon.winfo_x())
+        self._fi_dy = e.y_root - (self._fi_y if self._fi_layered
+                                  else self.float_icon.winfo_y())
 
     def _fi_drag(self, e):
         self._fi_dragged = True
         nx = e.x_root - self._fi_dx
         ny = e.y_root - self._fi_dy
-        self.float_icon.geometry(f'+{nx}+{ny}')
+        self._fi_x, self._fi_y = nx, ny
+        if self._fi_layered:
+            self._update_fi_layered()
+        else:
+            self.float_icon.geometry(f'+{nx}+{ny}')
 
     def _fi_release(self, e):
         if not self._fi_dragged:
@@ -761,6 +1079,23 @@ class TodoWidget:
                 self._show()
 
     def _fi_hover(self, entering):
+        # Layered windows hit-test per-pixel alpha: while the magnify
+        # animation shifts the alpha mask under a cursor parked near the
+        # rim, Tk emits spurious <Leave>/<Enter> pairs -> pulse-flicker.
+        # Hysteresis: ignore duplicate <Enter>, and only accept <Leave>
+        # when the pointer has genuinely left the icon rect.
+        if entering and self._fi_hovering:
+            return
+        if not entering and self._fi_hovering:
+            try:
+                px = (self.float_icon.winfo_pointerx()
+                      - self.float_icon.winfo_rootx())
+                py = (self.float_icon.winfo_pointery()
+                      - self.float_icon.winfo_rooty())
+                if 0 <= px < self._fi_cur_size and 0 <= py < self._fi_cur_size:
+                    return   # pointer still over the icon — spurious leave
+            except Exception:
+                pass
         self._fi_hovering = entering
         target = FI_MAG_SIZE if entering else FLOAT_ICON_SIZE
         if self._fi_anim_id:
@@ -780,15 +1115,22 @@ class TodoWidget:
         if abs(new_size - target_size) < 2:
             new_size = target_size
         # Reposition to keep center anchored
-        cx = self.float_icon.winfo_x() + cur // 2
-        cy = self.float_icon.winfo_y() + cur // 2
+        cx = (self._fi_x if self._fi_layered
+              else self.float_icon.winfo_x()) + cur // 2
+        cy = (self._fi_y if self._fi_layered
+              else self.float_icon.winfo_y()) + cur // 2
         nx = cx - new_size // 2
         ny = cy - new_size // 2
-        # Generate image at new size
+        # Render at the new size
         color = C['accent'] if self._fi_hovering else '#18181b'
-        self._fi_img_anim = self._make_fi_image(color, size=new_size)
-        self._fi_lbl.config(image=self._fi_img_anim)
-        self.float_icon.geometry(f'{new_size}x{new_size}+{nx}+{ny}')
+        if self._fi_layered:
+            self._fi_x, self._fi_y = nx, ny
+            self._fi_cur_rgba = self._make_fi_image(color, size=new_size)
+            self._update_fi_layered()
+        else:
+            self._fi_img_anim = self._make_fi_photo(color, size=new_size)
+            self._fi_lbl.config(image=self._fi_img_anim)
+            self.float_icon.geometry(f'{new_size}x{new_size}+{nx}+{ny}')
         self._fi_cur_size = new_size
         if new_size != target_size:
             self._fi_anim_id = self.root.after(FI_MAG_INTERVAL,
@@ -838,7 +1180,28 @@ class TodoWidget:
             pass
 
     def _poll_auto_hide(self) -> None:
-        """Poll every 100ms: hide when mouse is outside AND no widget has focus."""
+        """Poll every 100ms.
+
+        Always: re-pin the floating dot icon above every app (lift+topmost),
+        so no other window can permanently bury it — the dot only set
+        -topmost once at startup, which let newly opened apps cover it.
+        Auto-hide guard: hide the widget when mouse is outside AND no
+        widget has focus."""
+        try:
+            fi = getattr(self, 'float_icon', None)
+            if fi is not None and fi.winfo_exists():
+                # Re-claim the topmost band only when it was actually lost;
+                # re-issuing -topmost every tick churns the layered window.
+                if sys.platform == 'win32':
+                    hwnd = self._win_hwnd(fi)
+                    if not _GetWindowLong(hwnd, _GWL_EXSTYLE) & _WS_EX_TOPMOST:
+                        fi.lift()
+                        fi.attributes('-topmost', True)
+                else:
+                    fi.lift()
+                    fi.attributes('-topmost', True)
+        except Exception:
+            pass
         if self.visible and not self._menu_open:
             try:
                 mx = self.root.winfo_pointerx()
@@ -861,15 +1224,17 @@ class TodoWidget:
     def _get_fi_center(self):
         """Get the floating icon center point as the genie anchor."""
         if hasattr(self, 'float_icon') and self.float_icon.winfo_exists():
-            return (self.float_icon.winfo_x() + self._fi_cur_size // 2,
-                    self.float_icon.winfo_y() + self._fi_cur_size // 2)
+            x = self._fi_x if getattr(self, '_fi_layered', False) else self.float_icon.winfo_x()
+            y = self._fi_y if getattr(self, '_fi_layered', False) else self.float_icon.winfo_y()
+            return (x + self._fi_cur_size // 2,
+                    y + self._fi_cur_size // 2)
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         return (sw - FLOAT_MARGIN_X, sh - FLOAT_MARGIN_Y)
 
     def _show(self) -> None:
-        """Genie effect: window emerges from the floating icon."""
-        if self.visible:
+        """Genie effect: window emerges from the floating dot."""
+        if self.visible or self._animating:
             return
         if self._minimized:
             self._toggle_minimize()
@@ -899,7 +1264,32 @@ class TodoWidget:
             y_end = max(0, fi_y - H - 10)
 
         anchor_x, anchor_y = self._get_fi_center()
+        target_alpha = 0.55 if self._theme == 'glass' else 0.97
 
+        # ── True genie: warped overlay pours out of the dot, real window
+        #    appears underneath on the final frame ──
+        if (getattr(self.store, 'genie', True)
+                and getattr(self, '_last_snapshot', None) is not None):
+            self._animating = True
+
+            def finish(ok=True):
+                self.root.geometry(f'{W}x{H}+{x_end}+{y_end}')
+                self.root.attributes('-alpha', target_alpha)
+                self.root.deiconify()
+                self.root.lift()
+                self.root.attributes('-topmost', True)
+                self.visible = True
+                self._animating = False
+
+            # Park the real window at its final rect (hidden until reveal)
+            self.root.geometry(f'{W}x{H}+{x_end}+{y_end}')
+            if self._play_genie(W, H, anchor_x, anchor_y,
+                                opening=True, done=finish,
+                                ox=x_end, oy=y_end):
+                return
+            self._animating = False
+
+        # ── Fallback: original funnel-squash ──
         self.root.geometry(f'4x4+{anchor_x}+{anchor_y}')
         self.root.attributes('-alpha', 0.0)
         self.root.deiconify()
@@ -907,15 +1297,141 @@ class TodoWidget:
         self.root.attributes('-topmost', True)
         self.visible = True
 
-        target_alpha = 0.55 if self._theme == 'glass' else 0.97
         gp = {
             'wx': x_end, 'wy': y_end, 'ww': W, 'wh': H,
             'ax': anchor_x, 'ay': anchor_y,
         }
         self._genie_step(gp, 0.0, target_alpha, 0, 18, opening=True)
 
+    def _play_genie(self, ww: int, wh: int, ax: int, ay: int,
+                    opening: bool, done, ox: int = 0, oy: int = 0) -> bool:
+        """Play the true genie warp: slice the window snapshot into horizontal
+        strips whose widths follow a concave bezier funnel anchored at the
+        dot, compositing each frame through the layered-window pipeline.
+
+        (ax, ay) is the anchor point in SCREEN coordinates (the floating
+        icon's center); (ox, oy) is the screen origin of the window rect the
+        warp plays over. The geometry math itself runs in window-LOCAL
+        coordinates, so the anchor is converted once here — feeding screen
+        coords straight into _genie_rows offsets every strip center by the
+        window origin and smears the warp into a diagonal stair-step.
+
+        Returns True if playback started (done(ok) fires exactly once);
+        False when the environment can't support it (caller falls back)."""
+        snap = getattr(self, '_last_snapshot', None)
+        if snap is None or Image is None or sys.platform != 'win32':
+            return False
+
+        ov = tk.Toplevel(self.root)
+        ov.overrideredirect(True)
+        ov.attributes('-topmost', True)
+        ov.configure(bg='#010101')
+        ov.withdraw()
+        if not self._win_layered_enable(ov):
+            ov.destroy()
+            return False
+
+        state = {'i': 0, 'alive': True, 'mapped': False}
+
+        def cleanup():
+            try:
+                ov.destroy()
+            except Exception:
+                pass
+
+        def frame():
+            if not state['alive'] or not ov.winfo_exists():
+                return
+            reported = {'fired': False}   # done() must fire exactly once
+            try:
+                i = state['i']
+                p = i / (GENIE_FRAMES - 1)
+                q = p if not opening else 1.0 - p   # opening rewinds the warp
+                # SCREEN -> LOCAL: _genie_rows expects the anchor relative to
+                # the window rect; without this the funnel axis points past
+                # the screen edge and the strips shear into a parallelogram.
+                rows = _genie_rows(ww, wh, ax - ox, ay - oy, q)
+
+                # Bounding box of this frame's silhouette
+                ys = [r[0] for r in rows] + [rows[-1][0] + rows[-1][1]]
+                xs_l = [r[3] - r[2] for r in rows]
+                xs_r = [r[3] + r[2] for r in rows]
+                bx0, by0 = int(min(xs_l)) - 1, int(min(ys)) - 1
+                bx1, by1 = int(max(xs_r)) + 1, int(max(ys)) + 1
+                bw, bh = max(2, bx1 - bx0), max(2, by1 - by0)
+
+                canvas = Image.new('RGBA', (bw, bh), (0, 0, 0, 0))
+                R = len(rows)
+                feather = max(2, min(6, bw // 80))
+                ramp_cache: dict[int, Image.Image] = {}
+                for j, (dy, dh, half_w, cx) in enumerate(rows):
+                    sy0 = int(j * wh / R)
+                    sy1 = max(sy0 + 1, int((j + 1) * wh / R))
+                    sw = int(max(4, half_w * 2))
+                    strip = snap.crop((0, sy0, ww, sy1)).resize(
+                        (sw, int(dh) + 2), Image.LANCZOS)    # +2px overlaps seams
+                    # Soft left/right alpha edges: hard rectangle seams and
+                    # the stair-step silhouette are what made the warp look
+                    # pixely. Compositing feathered strips blends them.
+                    ramp = ramp_cache.get(sw)
+                    if ramp is None:
+                        ramp = _feather_ramp(sw, min(feather, sw // 3))
+                        ramp_cache[sw] = ramp
+                    strip.putalpha(ramp.resize((sw, strip.height)))
+                    canvas.alpha_composite(
+                        strip, (int(cx - half_w) - bx0, int(dy) - by0))
+
+                # Anti-alias the union silhouette: blur ONLY the alpha channel
+                # (content stays crisp), turning the blocky strip outline
+                # into a smooth funnel edge.
+                canvas.putalpha(
+                    canvas.getchannel('A').filter(
+                        ImageFilter.GaussianBlur(0.8)))
+
+                # Strip coords are window-local; ULW wants a SCREEN position.
+                ok = self._win_layered_paint(ov, canvas, bx0 + ox, by0 + oy,
+                                             const_alpha=_genie_alpha(q),
+                                             tag='genie')
+                if not ok:
+                    state['alive'] = False
+                    reported['fired'] = True
+                    done(False)
+                    cleanup()
+                    return
+                # CRITICAL: ULW paints even *unmapped* windows — but nothing is
+                # displayed until the window maps. Withdrawn-at-birth overlays
+                # must be mapped after the first paint or the effect is invisible.
+                if not state['mapped']:
+                    ov.deiconify()
+                    state['mapped'] = True
+                if i < GENIE_FRAMES - 1:
+                    state['i'] += 1
+                    self.root.after(GENIE_INTERVAL_MS, frame)
+                else:
+                    state['alive'] = False
+                    reported['fired'] = True
+                    if opening:
+                        # Reveal the real window UNDER the overlay first, then
+                        # drop the overlay next tick — no dead-frame flash.
+                        done(True)
+                        self.root.after(80, cleanup)
+                    else:
+                        cleanup()
+                        done(True)
+            except Exception as e:
+                # Fail-safe teardown: an exception mid-warp must never leave
+                # the overlay parked on screen showing a stale warped frame.
+                _log(f'[genie] frame {state["i"]} error: {e}')
+                state['alive'] = False
+                cleanup()
+                if not reported['fired']:
+                    done(False)
+
+        frame()
+        return True
+
     def _genie_step(self, gp, a0, a1, step, total, opening):
-        """macOS-style genie: bottom-center of window tracks directly into/out of icon."""
+        """Fallback funnel-squash animation (used when snapshots unavailable)."""
         if opening and (not self.visible or not self.root.winfo_exists()):
             return
         if not opening and (self.visible or not self.root.winfo_exists()):
@@ -974,8 +1490,8 @@ class TodoWidget:
         self.root.attributes('-alpha', ca)
 
         if step < total:
-            self.root.after(10, lambda: self._genie_step(gp, a0, a1,
-                                                          step + 1, total, opening))
+            self.root.after(ANIM_INTERVAL_MS, lambda: self._genie_step(gp, a0, a1,
+                                                           step + 1, total, opening))
         elif not opening:
             self.root.withdraw()
             self.root.geometry(f'{ww}x{wh}+{wx}+{wy}')
@@ -984,27 +1500,60 @@ class TodoWidget:
         self.root.after(0, self._hide)
 
     def _hide(self) -> None:
-        """Genie effect: window squishes into the floating icon."""
-        if not self.visible:
+        """Genie effect: the window is photographed, then its image warps
+        into the floating dot while the real window hides instantly."""
+        if not self.visible or self._animating:
             return
-        try:
-            pass  # geometry saved via self.store on hide
-        except Exception:
-            pass
-        self.visible = False
-        self._save()
 
         wx = self.root.winfo_x()
         wy = self.root.winfo_y()
         ww = self.root.winfo_width()
         wh = self.root.winfo_height()
+        # Record geometry now — the save wrapper only captures it while visible
+        try:
+            self.store.geometry = f'{ww}x{wh}+{wx}+{wy}'
+        except Exception:
+            pass
+        self.visible = False
+        self._save()
+
         anchor_x, anchor_y = self._get_fi_center()
 
+        # ── True genie: photograph the window, hide it, warp the photo ──
+        if (getattr(self.store, 'genie', True)
+                and Image is not None and ImageGrab is not None
+                and ww > 8 and wh > 8):
+            try:
+                snap = ImageGrab.grab((wx, wy, wx + ww, wy + wh)).convert('RGBA')
+                self._last_snapshot = snap
+            except Exception as e:
+                _log(f'[genie] snapshot failed: {e}')
+
+            if getattr(self, '_last_snapshot', None) is not None:
+                self._animating = True
+
+                def finish(ok=True):
+                    self.root.withdraw()
+                    self.root.geometry(f'{ww}x{wh}+{wx}+{wy}')
+                    self._animating = False
+
+                # Hide the real window first — the overlay takes over visually
+                self.root.withdraw()
+                if self._play_genie(ww, wh, anchor_x, anchor_y,
+                                    opening=False, done=finish,
+                                    ox=wx, oy=wy):
+                    return
+                # Playback refused: restore the window (still visible)
+                self._animating = False
+                self.root.deiconify()
+                self.visible = True
+
+        # ── Fallback: original funnel-squash ──
+        current_alpha = 0.55 if self._theme == 'glass' else 0.97
         gp = {
             'wx': wx, 'wy': wy, 'ww': ww, 'wh': wh,
             'ax': anchor_x, 'ay': anchor_y,
         }
-        current_alpha = 0.55 if self._theme == 'glass' else 0.97
         self._genie_step(gp, current_alpha, 0.0, 0, 18, opening=False)
 
     def _quit_app(self) -> None:
@@ -1042,6 +1591,30 @@ class TodoWidget:
         self.root.bind('<Control-F>', lambda e: self._search_entry.focus_set())
         self.root.bind('<Control-e>', lambda e: self._export_list_md())
         self.root.bind('<Control-E>', lambda e: self._export_list_md())
+        self.root.bind('<Control-g>', lambda e: self._toggle_genie())
+        self.root.bind('<Control-G>', lambda e: self._toggle_genie())
+
+    def _toggle_genie(self) -> None:
+        """Ctrl+G: switch between the true genie warp and the classic
+        funnel-squash. Persisted across restarts."""
+        self.store.genie = not getattr(self.store, 'genie', True)
+        self._save()
+        state = 'ON' if self.store.genie else 'OFF'
+        _log(f'[genie] toggled {state}')
+        self._toast(f'Genie animation: {state}')
+
+    def _toast(self, text: str, ms: int = 1300) -> None:
+        """Small transient accent-colored notice near the widget header."""
+        t = tk.Toplevel(self.root)
+        t.overrideredirect(True)
+        t.attributes('-topmost', True)
+        t.configure(bg=C['accent'])
+        x = self.root.winfo_x() + 16
+        y = self.root.winfo_y() + HEADER_HEIGHT + 8
+        t.geometry(f'+{x}+{y}')
+        tk.Label(t, text=text, bg=C['accent'], fg=C['white'],
+                 font=('Segoe UI', 9, 'bold'), padx=12, pady=5).pack()
+        t.after(ms, t.destroy)
 
     def _on_escape(self):
         """Escape clears search first, then hides window."""
@@ -1134,7 +1707,14 @@ class TodoWidget:
             self._fi_img_cache.clear()  # invalidate cache for new accent color
             self._fi_img_normal = self._make_fi_image('#18181b')
             self._fi_img_hover  = self._make_fi_image(C['accent'])
-            self._fi_lbl.config(image=self._fi_img_normal)
+            if getattr(self, '_fi_layered', False):
+                self._fi_cur_rgba = (self._fi_img_hover if self._fi_hovering
+                                     else self._fi_img_normal)
+                self._update_fi_layered()
+            else:
+                photo = (self._make_fi_photo(C['accent']) if self._fi_hovering
+                         else self._make_fi_photo('#18181b'))
+                self._fi_lbl.config(image=photo)
         self._save()
 
     # ── Build ────────────────────────────────────────────────────────────────
